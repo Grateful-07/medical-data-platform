@@ -1,82 +1,44 @@
+import subprocess
 import os
-import json
-import logging
-from dagster import asset, AssetExecutionContext
-import psycopg2
-from psycopg2.extras import execute_values
-from ultralytics import YOLO
+from dagster import op, job, ScheduleDefinition, AssetExecutionContext
 
-# Reuse the structural logic from your hardened script
-from src import yolo_enrichment
+@op(description="Task 1: Scrapes unstructured medical data streams from Telegram channels.")
+def scrape_telegram_data(context: AssetExecutionContext):
+    context.log.info("Starting production scraping execution run...")
+    # Adjust pathing to fire from your project root
+    result = subprocess.run(["python", "src/scraper.py"], capture_output=True, text=True, check=True)
+    context.log.info(result.stdout)
 
-@asset(compute_kind="python")
-def scanned_image_paths(context: AssetExecutionContext) -> list:
-    """Discovers and validates available raw files within the channel directories."""
-    context.log.info(f"Scanning target path: {IMAGES_DIR}")
-    paths = yolo_enrichment.find_images(yolo_enrichment.IMAGES_DIR)
-    context.log.info(f"Identified {len(paths)} files ready for feature extraction.")
-    return paths
+@op(description="Task 1/2: Loads raw JSON data files into the landing zone of your PostgreSQL database.")
+def load_raw_to_postgres(context: AssetExecutionContext, start_signal=None):
+    context.log.info("Initiating database raw loading routine...")
+    result = subprocess.run(["python", "src/load_to_postgres.py"], capture_output=True, text=True, check=True)
+    context.log.info(result.stdout)
 
-@asset(compute_kind="YOLOv8")
-def image_enrichment_matrix(context: AssetExecutionContext, scanned_image_paths: list) -> list:
-    """Executes computer vision inference on scanned files using YOLOv8 Nano."""
-    if not scanned_image_paths:
-        context.log.warning("No files provided for object detection. Skipping step.")
-        return []
+@op(description="Task 3: Runs YOLOv8 object detection inference and exports classification matrix CSV.")
+def run_yolo_enrichment(context: AssetExecutionContext, start_signal=None):
+    context.log.info("Spawning YOLOv8 object recognition and image classification layer...")
+    result = subprocess.run(["python", "src/yolo_detect.py"], capture_output=True, text=True, check=True)
+    context.log.info(result.stdout)
 
-    context.log.info("Loading YOLOv8 model weights...")
-    model = YOLO("yolov8n.pt")
-    records = []
+@op(description="Task 2/3: Triggers the dbt compilation network to transform raw rows into analytical star schema marts.")
+def run_dbt_transformations(context: AssetExecutionContext, db_load_done, yolo_done):
+    context.log.info("Triggering downstream dbt build pipeline across relational tables...")
+    result = subprocess.run(["dbt", "build"], capture_output=True, text=True, check=True)
+    context.log.info(result.stdout)
 
-    for idx, img_path in enumerate(scanned_image_paths, start=1):
-        filename = os.path.basename(img_path)
-        parent_dir = os.path.basename(os.path.dirname(img_path))
-        channel_name = parent_dir if parent_dir != "images" else "unknown"
+@job(description="Automated End-to-End Medical Intelligence ETL Pipeline Graph.")
+def medical_intelligence_pipeline():
+    # Establishes a clean, sequentially dependent execution graph
+    scraped = scrape_telegram_data()
+    db_loaded = load_raw_to_postgres(scraped)
+    yolo_done = run_yolo_enrichment(scraped)
+    
+    # Transformation layers compile ONLY after database staging and YOLO records match up completely
+    run_dbt_transformations(db_load_done=db_loaded, yolo_done=yolo_done)
 
-        try:
-            results = model(img_path, verbose=False)[0]
-            detections = {}
-            for box in results.boxes:
-                class_id = int(box.cls[0])
-                label = model.names[class_id]
-                confidence = float(box.conf[0])
-
-                if label not in detections:
-                    detections[label] = {"count": 0, "confidences": []}
-                detections[label]["count"] += 1
-                detections[label]["confidences"].append(round(confidence, 3))
-
-            records.append((img_path, channel_name, json.dumps(detections)))
-        except Exception as e:
-            context.log.error(f"Inference processing failure on {filename}: {e}")
-
-    return records
-
-@asset(compute_kind="PostgreSQL")
-def warehouse_load(context: AssetExecutionContext, image_enrichment_matrix: list) -> None:
-    """Atomically upserts enriched metadata tables into the PostgreSQL warehouse."""
-    if not image_enrichment_matrix:
-        context.log.warning("No records prepared for ingestion. Ingestion skipped.")
-        return
-
-    try:
-        # Added yolo_enrichment. prefix here
-        conn = yolo_enrichment.get_db_connection()
-        yolo_enrichment.init_db(conn)
-        
-        with conn.cursor() as cur:
-            query = """
-                INSERT INTO image_detections (image_path, channel_name, detected_objects)
-                VALUES %s
-                ON CONFLICT (image_path) DO UPDATE 
-                SET detected_objects = EXCLUDED.detected_objects,
-                    processed_at = CURRENT_TIMESTAMP;
-            """
-            execute_values(cur, query, image_enrichment_matrix)
-            conn.commit()
-            
-        context.log.info(f"Successfully materialized {len(image_enrichment_matrix)} records into the warehouse.")
-        conn.close()
-    except Exception as e:
-        context.log.error(f"Ingestion failed. Database transaction rolled back. Details: {e}")
-        raise e
+# Automate pipeline execution via CRON scheduling to fire daily at midnight
+daily_pipeline_schedule = ScheduleDefinition(
+    job=medical_intelligence_pipeline,
+    cron_schedule="0 0 * * *"
+)
